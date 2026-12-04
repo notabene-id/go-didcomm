@@ -1,0 +1,39 @@
+# One grouped PR per ecosystem, weekly. The 7-day cooldown keeps a release out
+# until it is a week old; security updates are not delayed by it.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "20:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: chore
+      include: scope
+    cooldown:
+      default-days: 7
+    groups:
+      go:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "20:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: chore
+      include: scope
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
