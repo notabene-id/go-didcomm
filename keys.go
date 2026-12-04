@@ -50,6 +50,47 @@ func GenerateKeyPair() (*KeyPair, error) {
 	return keyPairFromEd25519(pub, priv)
 }
 
+// GenerateMLKEMKeyPair generates a new Ed25519 signing key pair paired with a post-quantum
+// ML-KEM encryption key (MLKEM768A256KW() or MLKEM1024A256KW()).
+func GenerateMLKEMKeyPair(alg jwa.KeyEncryptionAlgorithm) (*KeyPair, error) {
+	normAlg, ok := normalizeMLKEMAlg(alg.String())
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedKeyType, alg.String())
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate ed25519 key: %w", err)
+	}
+
+	sigJWK, err := jwk.Import(priv)
+	if err != nil {
+		return nil, fmt.Errorf("import signing key to JWK: %w", err)
+	}
+	err = mustSet(sigJWK, jwk.AlgorithmKey, jwa.EdDSA())
+	if err != nil {
+		return nil, err
+	}
+
+	var encJWK jwk.Key
+	switch normAlg.String() {
+	case mlkem1024AlgName:
+		encJWK, err = GenerateMLKEM1024Key()
+	case mlkem768AlgName:
+		encJWK, err = GenerateMLKEM768Key()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return &KeyPair{
+		signingPrivate: priv,
+		signingPublic:  pub,
+		SigningJWK:     sigJWK,
+		EncryptionJWK:  encJWK,
+	}, nil
+}
+
 // keyPairFromEd25519 creates a KeyPair from existing Ed25519 keys.
 func keyPairFromEd25519(pub ed25519.PublicKey, priv ed25519.PrivateKey) (*KeyPair, error) {
 	// Convert to X25519

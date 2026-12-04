@@ -24,7 +24,8 @@ type CryptoOperations interface {
 	// not a conforming DIDComm transmission format.
 	Sign(ctx context.Context, kid string, payload []byte, headers jws.Headers) ([]byte, error)
 
-	// Decrypt decrypts a JWE message using the ECDH-ES+A256KW key identified by kid.
+	// Decrypt decrypts a JWE message using the encryption key identified by kid
+	// (ECDH-ES+A256KW for X25519 keys, or ML-KEM-768+A256KW / ML-KEM-1024+A256KW for ML-KEM keys).
 	Decrypt(ctx context.Context, kid string, encrypted []byte) ([]byte, error)
 }
 
@@ -102,6 +103,17 @@ func (s *InMemorySecretsStore) Decrypt(_ context.Context, kid string, encrypted 
 	key, err := s.getKey(kid)
 	if err != nil {
 		return nil, err
+	}
+	if akp, ok := asMLKEMKey(key); ok {
+		alg, decrypter, decErr := newMLKEMKeyDecrypter(akp)
+		if decErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDecryptionFailed, decErr)
+		}
+		decrypted, decErr := jwe.Decrypt(encrypted, jwe.WithKey(alg, decrypter))
+		if decErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDecryptionFailed, decErr)
+		}
+		return decrypted, nil
 	}
 	decrypted, err := jwe.Decrypt(encrypted, jwe.WithKey(jwa.ECDH_ES_A256KW(), key))
 	if err != nil {

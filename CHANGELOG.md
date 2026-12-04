@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Post-quantum JWE key encryption support for FIPS 203 `ML-KEM-1024+A256KW` (NSA CNSA 2.0) and `ML-KEM-768+A256KW` with `A256CBC-HS512` (`draft-ietf-jose-pqc-kem`, interoperable with `tap-clever`), including mixed classic X25519 and ML-KEM multi-recipient messages.
+- IETF JOSE `kty: "AKP"` (Algorithm Key Pair) JWK parser and serializer registered with `jwx/v3`, plus key and DID helpers (`KeyTypeAKP`, `MLKEM768A256KW`, `MLKEM1024A256KW`, `GenerateMLKEM768Key`, `GenerateMLKEM1024Key`, `NewMLKEMKeyFromSeed`, `NewMLKEMPublicKey`, `GenerateMLKEMKeyPair`, `GenerateDIDWebMLKEM`).
+
 ## [0.4.0] - 2026-05-05
 
 ### Fixed

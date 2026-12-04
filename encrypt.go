@@ -8,7 +8,8 @@ import (
 	"github.com/lestrrat-go/jwx/v3/jwk"
 )
 
-// anoncrypt encrypts a payload for one or more recipients using ECDH-ES+A256KW / A256CBC-HS512.
+// anoncrypt encrypts a payload for one or more recipients using each recipient's key algorithm
+// (ECDH-ES+A256KW for X25519, ML-KEM-768+A256KW or ML-KEM-1024+A256KW for ML-KEM) with A256CBC-HS512.
 // This is anonymous encryption — the sender is not identified.
 func anoncrypt(payload []byte, recipientKeys []jwk.Key) ([]byte, error) {
 	if len(recipientKeys) == 0 {
@@ -20,13 +21,11 @@ func anoncrypt(payload []byte, recipientKeys []jwk.Key) ([]byte, error) {
 	}
 
 	for _, rk := range recipientKeys {
-		per := jwe.NewHeaders()
-		if kid, ok := rk.KeyID(); ok && kid != "" {
-			if err := mustSet(per, jwe.KeyIDKey, kid); err != nil {
-				return nil, err
-			}
+		opt, err := recipientEncryptOption(rk)
+		if err != nil {
+			return nil, err
 		}
-		opts = append(opts, jwe.WithKey(jwa.ECDH_ES_A256KW(), rk, jwe.WithPerRecipientHeaders(per)))
+		opts = append(opts, opt)
 	}
 
 	hdrs := jwe.NewHeaders()

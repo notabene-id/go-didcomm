@@ -188,16 +188,29 @@ func GenerateDIDKey() (*DIDDocument, *KeyPair, error) {
 // GenerateDIDWeb generates a did:web with Ed25519/X25519 keys.
 // The caller is responsible for hosting the returned DID document at the appropriate URL.
 func GenerateDIDWeb(domain, path string) (*DIDDocument, *KeyPair, error) {
+	kp, err := GenerateKeyPair()
+	if err != nil {
+		return nil, nil, err
+	}
+	return buildDIDWebDocument(domain, path, kp)
+}
+
+// GenerateDIDWebMLKEM generates a did:web with an Ed25519 signing key and a post-quantum
+// ML-KEM encryption key (MLKEM768A256KW() or MLKEM1024A256KW()).
+func GenerateDIDWebMLKEM(domain, path string, alg jwa.KeyEncryptionAlgorithm) (*DIDDocument, *KeyPair, error) {
+	kp, err := GenerateMLKEMKeyPair(alg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return buildDIDWebDocument(domain, path, kp)
+}
+
+func buildDIDWebDocument(domain, path string, kp *KeyPair) (*DIDDocument, *KeyPair, error) {
 	if domain == "" {
 		return nil, nil, fmt.Errorf("%w: empty domain", ErrInvalidMessage)
 	}
 	if strings.ContainsAny(domain, " \t\n\r") {
 		return nil, nil, fmt.Errorf("%w: domain contains whitespace", ErrInvalidMessage)
-	}
-
-	kp, err := GenerateKeyPair()
-	if err != nil {
-		return nil, nil, err
 	}
 
 	// Build did:web identifier
@@ -247,9 +260,14 @@ func buildDIDDocument(did, sigKID, encKID string, kp *KeyPair) (*DIDDocument, *K
 	if err != nil {
 		return nil, nil, err
 	}
-	err = mustSet(encPubJWK, jwk.AlgorithmKey, jwa.ECDH_ES_A256KW())
-	if err != nil {
-		return nil, nil, err
+	encVMType := "X25519KeyAgreementKey2020"
+	if _, isAKP := asMLKEMKey(encPubJWK); isAKP {
+		encVMType = "JsonWebKey2020"
+	} else {
+		err = mustSet(encPubJWK, jwk.AlgorithmKey, jwa.ECDH_ES_A256KW())
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	doc := &DIDDocument{
@@ -265,7 +283,7 @@ func buildDIDDocument(did, sigKID, encKID string, kp *KeyPair) (*DIDDocument, *K
 		KeyAgreement: []VerificationMethod{
 			{
 				ID:         encKID,
-				Type:       "X25519KeyAgreementKey2020",
+				Type:       encVMType,
 				Controller: did,
 				PublicKey:  encPubJWK,
 			},

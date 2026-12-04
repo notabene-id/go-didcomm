@@ -20,13 +20,11 @@ func authcryptEnvelope(signed []byte, senderKID string, recipientKeys []jwk.Key)
 	}
 
 	for _, rk := range recipientKeys {
-		per := jwe.NewHeaders()
-		if kid, ok := rk.KeyID(); ok && kid != "" {
-			if err := mustSet(per, jwe.KeyIDKey, kid); err != nil {
-				return nil, err
-			}
+		opt, err := recipientEncryptOption(rk)
+		if err != nil {
+			return nil, err
 		}
-		opts = append(opts, jwe.WithKey(jwa.ECDH_ES_A256KW(), rk, jwe.WithPerRecipientHeaders(per)))
+		opts = append(opts, opt)
 	}
 
 	hdrs := jwe.NewHeaders()
