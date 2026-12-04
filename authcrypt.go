@@ -42,5 +42,5 @@ func authcryptEnvelope(signed []byte, senderKID string, recipientKeys []jwk.Key)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrEncryptionFailed, err)
 	}
-	return encrypted, nil
+	return ensureGeneralJWEJSON(encrypted)
 }

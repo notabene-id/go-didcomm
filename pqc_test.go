@@ -5,13 +5,18 @@ import (
 	"context"
 	"crypto"
 	"crypto/mlkem"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwe"
 	"github.com/lestrrat-go/jwx/v3/jwk"
 )
 
@@ -42,6 +47,20 @@ func TestA256KW_RFC3394Vector(t *testing.T) {
 	tampered[0] ^= 0x01
 	if _, err := a256kwUnwrap(kek, tampered); err == nil {
 		t.Fatal("expected tampered ciphertext to fail unwrap")
+	}
+
+	// Invalid KEK and input lengths
+	if _, err := a256kwWrap(kek[:16], keyData); err == nil {
+		t.Fatal("expected short KEK to fail wrap")
+	}
+	if _, err := a256kwWrap(kek, keyData[:15]); err == nil {
+		t.Fatal("expected non-multiple-of-8 plaintext to fail wrap")
+	}
+	if _, err := a256kwUnwrap(kek[:16], wrapped); err == nil {
+		t.Fatal("expected short KEK to fail unwrap")
+	}
+	if _, err := a256kwUnwrap(kek, wrapped[:16]); err == nil {
+		t.Fatal("expected short ciphertext to fail unwrap")
 	}
 }
 
@@ -105,7 +124,7 @@ func TestAKPJWK_Roundtrip(t *testing.T) {
 				t.Fatalf("parsed set len = %d, want 1", parsedSet.Len())
 			}
 
-			// PublicKeyOf strips priv
+			// PublicKeyOf strips priv (both in memory and serialized JSON)
 			pub, err := jwk.PublicKeyOf(parsedPriv)
 			if err != nil {
 				t.Fatalf("PublicKeyOf: %v", err)
@@ -113,6 +132,14 @@ func TestAKPJWK_Roundtrip(t *testing.T) {
 			if pub.Has("priv") {
 				t.Fatal("public key must not contain priv")
 			}
+			pubJSON, err := json.Marshal(pub)
+			if err != nil {
+				t.Fatalf("marshal public JWK: %v", err)
+			}
+			if strings.Contains(string(pubJSON), `"priv"`) {
+				t.Fatalf("serialized public JWK must not contain priv: %s", string(pubJSON))
+			}
+
 			var pubBytes []byte
 			if err = pub.Get("pub", &pubBytes); err != nil {
 				t.Fatalf("get pub: %v", err)
@@ -134,11 +161,14 @@ func TestAKPJWK_Roundtrip(t *testing.T) {
 				t.Fatal("private and public key thumbprints differ")
 			}
 
-			// Parse short alg name ("ML-KEM-1024" / "ML-KEM-768") as emitted by draft-ietf-jose-pqc-kem
-			shortJSON, _ := json.Marshal(map[string]string{
-				"kty": "AKP",
-				"alg": tc.name,
-				"pub": base64.RawURLEncoding.EncodeToString(pubBytes),
+			// Short alg name ("ML-KEM-1024" / "ML-KEM-768") is preserved in MarshalJSON & RFC 9964 Thumbprint
+			// while Algorithm() normalizes to ML-KEM-*+A256KW for JWE dispatch.
+			pubB64 := base64.RawURLEncoding.EncodeToString(pubBytes)
+			shortJSON, _ := json.Marshal(map[string]any{
+				"kty":     "AKP",
+				"alg":     tc.name,
+				"pub":     pubB64,
+				"key_ops": []string{"deriveKey"},
 			})
 			shortParsed, err := jwk.ParseKey(shortJSON)
 			if err != nil {
@@ -148,7 +178,107 @@ func TestAKPJWK_Roundtrip(t *testing.T) {
 			if shortAlg.String() != tc.wantAlg {
 				t.Fatalf("normalized short alg = %q, want %q", shortAlg.String(), tc.wantAlg)
 			}
+			ops, hasOps := shortParsed.KeyOps()
+			if !hasOps || len(ops) != 1 || string(ops[0]) != "deriveKey" {
+				t.Fatalf("key_ops = %v (ok=%v), want [deriveKey]", ops, hasOps)
+			}
+			shortTP, err := shortParsed.Thumbprint(crypto.SHA256)
+			if err != nil {
+				t.Fatalf("short thumbprint: %v", err)
+			}
+			wantCanonical := fmt.Sprintf(`{"alg":%q,"kty":"AKP","pub":%q}`, tc.name, pubB64)
+			wantTP := sha256.Sum256([]byte(wantCanonical))
+			if !bytes.Equal(shortTP, wantTP[:]) {
+				t.Fatalf("short-alg thumbprint mismatch: preserved raw alg should be hashed")
+			}
+			remarshaled, err := json.Marshal(shortParsed)
+			if err != nil {
+				t.Fatalf("remarshal short JWK: %v", err)
+			}
+			var rawOut map[string]any
+			_ = json.Unmarshal(remarshaled, &rawOut)
+			if rawOut["alg"] != tc.name {
+				t.Fatalf("remarshaled alg = %v, want %s", rawOut["alg"], tc.name)
+			}
 		})
+	}
+}
+
+func TestAKPJWK_ValidationAndNegativeCases(t *testing.T) {
+	priv, err := GenerateMLKEM1024Key()
+	if err != nil {
+		t.Fatalf("GenerateMLKEM1024Key: %v", err)
+	}
+
+	// Immutable fields cannot be overwritten via Set or removed via Remove
+	for _, field := range []string{"kty", "pub", "priv"} {
+		if setErr := priv.Set(field, "tampered"); setErr == nil {
+			t.Fatalf("expected Set(%q) to fail", field)
+		}
+	}
+	if setErr := priv.Set(jwk.AlgorithmKey, MLKEM768A256KW()); setErr == nil {
+		t.Fatal("expected changing ML-KEM-1024 key to ML-KEM-768 to fail")
+	}
+	for _, field := range []string{"kty", "alg", "pub"} {
+		if remErr := priv.Remove(field); remErr == nil {
+			t.Fatalf("expected Remove(%q) to fail", field)
+		}
+	}
+
+	// Unavailable hash must return an error, not panic
+	if _, tpErr := priv.Thumbprint(crypto.Hash(0)); tpErr == nil {
+		t.Fatal("expected unavailable hash to return error")
+	}
+
+	// Malformed AKP JWKs
+	pub, _ := jwk.PublicKeyOf(priv)
+	var pubBytes []byte
+	_ = pub.Get("pub", &pubBytes)
+	otherPriv, _ := GenerateMLKEM1024Key()
+	var otherSeed []byte
+	_ = otherPriv.Get("priv", &otherSeed)
+
+	badJWKs := []struct {
+		name string
+		json string
+	}{
+		{"missing pub and priv", `{"kty":"AKP","alg":"ML-KEM-1024+A256KW"}`},
+		{"empty priv", fmt.Sprintf(`{"kty":"AKP","alg":"ML-KEM-1024+A256KW","pub":%q,"priv":""}`, base64.RawURLEncoding.EncodeToString(pubBytes))},
+		{"null priv", fmt.Sprintf(`{"kty":"AKP","alg":"ML-KEM-1024+A256KW","pub":%q,"priv":null}`, base64.RawURLEncoding.EncodeToString(pubBytes))},
+		{"bad base64 pub", `{"kty":"AKP","alg":"ML-KEM-1024+A256KW","pub":"!!!not-base64!!!"}`},
+		{"wrong length pub", `{"kty":"AKP","alg":"ML-KEM-1024+A256KW","pub":"AAAA"}`},
+		{"oversized pub", fmt.Sprintf(`{"kty":"AKP","alg":"ML-KEM-1024+A256KW","pub":%q}`, strings.Repeat("A", 10000))},
+		{"pub priv mismatch", fmt.Sprintf(`{"kty":"AKP","alg":"ML-KEM-1024+A256KW","pub":%q,"priv":%q}`,
+			base64.RawURLEncoding.EncodeToString(pubBytes),
+			base64.RawURLEncoding.EncodeToString(otherSeed))},
+	}
+	for _, tc := range badJWKs {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, parseErr := jwk.ParseKey([]byte(tc.json)); parseErr == nil {
+				t.Fatalf("expected parse failure for %s", tc.name)
+			}
+		})
+	}
+
+	// Nil recipient key must return ErrEncryptionFailed, not panic
+	if _, optErr := recipientEncryptOption(nil); !errors.Is(optErr, ErrEncryptionFailed) {
+		t.Fatalf("expected ErrEncryptionFailed for nil key, got %v", optErr)
+	}
+
+	// Public-only ML-KEM key cannot create a decrypter
+	if _, _, decErr := NewMLKEMDecrypter(pub); decErr == nil {
+		t.Fatal("expected NewMLKEMDecrypter to fail on public-only key")
+	}
+
+	// Unsupported alg in constructors
+	if _, seedErr := NewMLKEMKeyFromSeed(jwa.ECDH_ES_A256KW(), make([]byte, 64)); !errors.Is(seedErr, ErrUnsupportedKeyType) {
+		t.Fatalf("expected ErrUnsupportedKeyType, got %v", seedErr)
+	}
+	if _, pubErr := NewMLKEMPublicKey(jwa.ECDH_ES_A256KW(), pubBytes); !errors.Is(pubErr, ErrUnsupportedKeyType) {
+		t.Fatalf("expected ErrUnsupportedKeyType, got %v", pubErr)
+	}
+	if _, kpErr := GenerateMLKEMKeyPair(jwa.ECDH_ES_A256KW()); !errors.Is(kpErr, ErrUnsupportedKeyType) {
+		t.Fatalf("expected ErrUnsupportedKeyType, got %v", kpErr)
 	}
 }
 
@@ -209,7 +339,7 @@ func TestClient_MLKEM_Anoncrypt_And_Authcrypt(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PackAnoncrypt: %v", err)
 			}
-			verifyMLKEMWireFormat(t, anonEnv, tc.wantAlg, tc.wantKemCtLen, false)
+			verifyMLKEMGeneralJWEFormat(t, anonEnv, tc.wantAlg, tc.wantKemCtLen, false)
 
 			anonRes, err := bobClient.Unpack(ctx, anonEnv)
 			if err != nil {
@@ -227,12 +357,22 @@ func TestClient_MLKEM_Anoncrypt_And_Authcrypt(t *testing.T) {
 				t.Fatalf("expected ErrDecryptionFailed for wrong recipient, got %v", wrongErr)
 			}
 
+			// Tampered ek header must fail decryption
+			tamperedEK := mutateFirstRecipientField(t, anonEnv, "ek", func(s string) string {
+				b, _ := base64.RawURLEncoding.DecodeString(s)
+				b[0] ^= 0xff
+				return base64.RawURLEncoding.EncodeToString(b)
+			})
+			if _, tamperErr := bobClient.Unpack(ctx, tamperedEK); !errors.Is(tamperErr, ErrDecryptionFailed) {
+				t.Fatalf("expected ErrDecryptionFailed for tampered ek, got %v", tamperErr)
+			}
+
 			// 2. Authcrypt (EdDSA inner JWS + ML-KEM outer JWE)
 			authEnv, err := aliceClient.PackAuthcrypt(ctx, msg)
 			if err != nil {
 				t.Fatalf("PackAuthcrypt: %v", err)
 			}
-			verifyMLKEMWireFormat(t, authEnv, tc.wantAlg, tc.wantKemCtLen, true)
+			verifyMLKEMGeneralJWEFormat(t, authEnv, tc.wantAlg, tc.wantKemCtLen, true)
 
 			authRes, err := bobClient.Unpack(ctx, authEnv)
 			if err != nil {
@@ -248,28 +388,52 @@ func TestClient_MLKEM_Anoncrypt_And_Authcrypt(t *testing.T) {
 	}
 }
 
-func verifyMLKEMWireFormat(t *testing.T, jweBytes []byte, wantAlg string, wantKemCtLen int, wantSkid bool) {
+func mutateFirstRecipientField(t *testing.T, jweBytes []byte, field string, fn func(string) string) []byte {
+	t.Helper()
+	var raw map[string]any
+	if err := json.Unmarshal(jweBytes, &raw); err != nil {
+		t.Fatalf("unmarshal JWE: %v", err)
+	}
+	recips := raw["recipients"].([]any)
+	r0 := recips[0].(map[string]any)
+	hdr := r0["header"].(map[string]any)
+	hdr[field] = fn(hdr[field].(string))
+	out, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatalf("marshal mutated JWE: %v", err)
+	}
+	return out
+}
+
+// verifyMLKEMGeneralJWEFormat verifies strict RFC 7516 §7.2.1 General JWE JSON Serialization
+// matching tap-clever: `recipients` array with disjoint `protected` and `recipients[0].header`.
+func verifyMLKEMGeneralJWEFormat(t *testing.T, jweBytes []byte, wantAlg string, wantKemCtLen int, wantSkid bool) {
 	t.Helper()
 
-	type recipientHeader struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
-		EK  string `json:"ek"`
-	}
 	var env struct {
 		Protected    string          `json:"protected"`
 		IV           string          `json:"iv"`
 		Ciphertext   string          `json:"ciphertext"`
 		Tag          string          `json:"tag"`
-		Header       recipientHeader `json:"header"`
+		Header       json.RawMessage `json:"header"`
 		EncryptedKey string          `json:"encrypted_key"`
 		Recipients   []struct {
-			Header       recipientHeader `json:"header"`
-			EncryptedKey string          `json:"encrypted_key"`
+			Header struct {
+				Alg string `json:"alg"`
+				Kid string `json:"kid"`
+				EK  string `json:"ek"`
+			} `json:"header"`
+			EncryptedKey string `json:"encrypted_key"`
 		} `json:"recipients"`
 	}
 	if err := json.Unmarshal(jweBytes, &env); err != nil {
 		t.Fatalf("unmarshal JWE JSON: %v\nraw: %s", err, string(jweBytes))
+	}
+	if len(env.Header) > 0 || env.EncryptedKey != "" {
+		t.Fatal("expected General JWE JSON without top-level flattened header/encrypted_key")
+	}
+	if len(env.Recipients) != 1 {
+		t.Fatalf("expected 1 recipient in General JWE JSON, got %d", len(env.Recipients))
 	}
 
 	protBytes, err := base64.RawURLEncoding.DecodeString(env.Protected)
@@ -292,99 +456,103 @@ func verifyMLKEMWireFormat(t *testing.T, jweBytes []byte, wantAlg string, wantKe
 		}
 	}
 
-	hdr := env.Header
-	encKey := env.EncryptedKey
-	if len(env.Recipients) > 0 {
-		hdr = env.Recipients[0].Header
-		encKey = env.Recipients[0].EncryptedKey
+	r := env.Recipients[0]
+	if r.Header.Alg != wantAlg {
+		t.Fatalf("recipient.header.alg = %q, want %q", r.Header.Alg, wantAlg)
 	}
-
-	if hdr.Alg != wantAlg {
-		t.Fatalf("recipient.header.alg = %q, want %q", hdr.Alg, wantAlg)
-	}
-	if hdr.Kid == "" {
+	if r.Header.Kid == "" {
 		t.Fatal("recipient.header.kid is empty")
 	}
-	kemCt, err := base64.RawURLEncoding.DecodeString(hdr.EK)
+	kemCt, err := base64.RawURLEncoding.DecodeString(r.Header.EK)
 	if err != nil {
 		t.Fatalf("decode recipient.header.ek: %v", err)
 	}
 	if len(kemCt) != wantKemCtLen {
 		t.Fatalf("KEM ciphertext len = %d, want %d", len(kemCt), wantKemCtLen)
 	}
-	wrapped, err := base64.RawURLEncoding.DecodeString(encKey)
+	wrapped, err := base64.RawURLEncoding.DecodeString(r.EncryptedKey)
 	if err != nil {
 		t.Fatalf("decode encrypted_key: %v", err)
 	}
-	if len(wrapped) != 72 {
-		t.Fatalf("wrapped CEK len = %d, want 72", len(wrapped))
+	if len(wrapped) != a256CBCHS512WrappedLen {
+		t.Fatalf("wrapped CEK len = %d, want %d", len(wrapped), a256CBCHS512WrappedLen)
 	}
 }
 
-func TestClient_Unpack_TapCleverGeneralJWEFormat(t *testing.T) {
-	// Verify go-didcomm can unpack General JWE JSON Serialization produced by tap-clever
-	// where `alg`, `kid`, and `ek` live exclusively in `recipients[0].header` and
-	// `protected` contains only `typ` and `enc`.
-	ctx := context.Background()
-
-	seed := make([]byte, mlkem.SeedSize)
-	for i := range seed {
-		seed[i] = byte(i + 1)
-	}
-	bobKey, err := NewMLKEMKeyFromSeed(MLKEM1024A256KW(), seed)
-	if err != nil {
-		t.Fatalf("NewMLKEMKeyFromSeed: %v", err)
-	}
-	bobKID := "did:web:bob.example#mlkem1024"
-	if err = bobKey.Set(jwk.KeyIDKey, bobKID); err != nil {
-		t.Fatalf("set kid: %v", err)
-	}
-
-	// Build a second dummy recipient to force General JWE JSON, then strip to 1 recipient
-	// in exact tap-clever layout (`protected` has only typ + enc; `recipients[0].header` has alg + kid + ek).
-	bobPub, err := jwk.PublicKeyOf(bobKey)
-	if err != nil {
-		t.Fatalf("PublicKeyOf: %v", err)
-	}
-	dummyKey, err := GenerateMLKEM1024Key()
+func TestMLKEM_RejectsContentEncryptionDowngrade(t *testing.T) {
+	priv, err := GenerateMLKEM1024Key()
 	if err != nil {
 		t.Fatalf("GenerateMLKEM1024Key: %v", err)
 	}
-	_ = dummyKey.Set(jwk.KeyIDKey, "did:web:dummy.example#mlkem1024")
-	dummyPub, _ := jwk.PublicKeyOf(dummyKey)
+	_ = priv.Set(jwk.KeyIDKey, "did:web:bob.example#mlkem1024")
+	pub, _ := jwk.PublicKeyOf(priv)
 
-	payload := []byte(`{"id":"tap-clever-1","type":"https://tap.rsvp/schema/1.0#Transfer","body":{"amount":"42"}}`)
-	multiJWE, err := anoncrypt(payload, []jwk.Key{bobPub, dummyPub})
+	opt, err := recipientEncryptOption(pub)
 	if err != nil {
-		t.Fatalf("anoncrypt: %v", err)
+		t.Fatalf("recipientEncryptOption: %v", err)
 	}
-
-	// Strip second recipient so it matches tap-clever's single-recipient General JWE JSON exactly.
-	var raw map[string]any
-	if err = json.Unmarshal(multiJWE, &raw); err != nil {
-		t.Fatalf("unmarshal multiJWE: %v", err)
-	}
-	recips := raw["recipients"].([]any)
-	raw["recipients"] = recips[:1]
-	singleGeneralJWE, err := json.Marshal(raw)
+	// Encrypt with A128GCM (downgraded from A256CBC-HS512)
+	downgraded, err := jwe.Encrypt(
+		[]byte(`{"id":"1","type":"test","body":{}}`),
+		jwe.WithContentEncryption(jwa.A128GCM()),
+		opt,
+		jwe.WithLegacyHeaderMerging(false),
+		jwe.WithJSON(),
+	)
 	if err != nil {
-		t.Fatalf("marshal singleGeneralJWE: %v", err)
+		t.Fatalf("encrypt downgraded: %v", err)
 	}
 
+	alg, dec, err := NewMLKEMDecrypter(priv)
+	if err != nil {
+		t.Fatalf("NewMLKEMDecrypter: %v", err)
+	}
+	if _, err := jwe.Decrypt(downgraded, jwe.WithKey(alg, dec)); err == nil {
+		t.Fatal("expected ML-KEM decrypter to reject A128GCM content encryption downgrade")
+	}
+}
+
+func TestAKPKey_ConcurrentAccess(t *testing.T) {
+	ctx := context.Background()
+	doc, kp, err := GenerateDIDWebMLKEM("concurrent.example", "", MLKEM1024A256KW())
+	if err != nil {
+		t.Fatalf("GenerateDIDWebMLKEM: %v", err)
+	}
+
+	resolver := NewInMemoryResolver()
+	resolver.Store(doc)
 	secrets := NewInMemorySecretsStore()
-	secrets.StoreKey(bobKey)
-	client := NewClient(NewInMemoryResolver(), secrets)
+	secrets.Store(kp)
+	client := NewClient(resolver, secrets)
 
-	res, err := client.Unpack(ctx, singleGeneralJWE)
+	msg := &Message{
+		ID:   "msg-race-1",
+		Type: "https://example.com/race",
+		To:   []string{doc.ID},
+		Body: json.RawMessage(`{"ok":true}`),
+	}
+	env, err := client.PackAnoncrypt(ctx, msg)
 	if err != nil {
-		t.Fatalf("Unpack tap-clever General JWE: %v", err)
+		t.Fatalf("PackAnoncrypt: %v", err)
 	}
-	if !res.Encrypted || res.Signed || !res.Anonymous {
-		t.Fatalf("unexpected flags: %+v", res)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, decErr := client.Unpack(ctx, env); decErr != nil {
+				t.Errorf("concurrent Unpack: %v", decErr)
+			}
+			if _, pubErr := jwk.PublicKeyOf(kp.EncryptionJWK); pubErr != nil {
+				t.Errorf("concurrent PublicKeyOf: %v", pubErr)
+			}
+			if _, jsonErr := json.Marshal(kp.EncryptionJWK); jsonErr != nil {
+				t.Errorf("concurrent MarshalJSON: %v", jsonErr)
+			}
+		}()
 	}
-	if res.Message.ID != "tap-clever-1" {
-		t.Fatalf("message ID = %q, want tap-clever-1", res.Message.ID)
-	}
+	wg.Wait()
 }
 
 func TestClient_MixedClassicAndMLKEMRecipients(t *testing.T) {

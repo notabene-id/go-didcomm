@@ -43,5 +43,5 @@ func anoncrypt(payload []byte, recipientKeys []jwk.Key) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrEncryptionFailed, err)
 	}
-	return encrypted, nil
+	return ensureGeneralJWEJSON(encrypted)
 }
