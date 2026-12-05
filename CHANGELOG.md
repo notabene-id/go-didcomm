@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`did:webvh` v1.0 support** ([spec](https://identity.foundation/didwebvh/v1.0/)):
+  - `DIDWebVHResolver` (`Resolve` and `ResolveWithMetadata`) with full log chain
+    verification (SCID, entry hashes, `eddsa-jcs-2022` Data Integrity proofs,
+    key pre-rotation, portability, deactivation, witnesses via `did-witness.json`,
+    and `?versionId` / `?versionTime` / `?versionNumber` DID URL queries),
+    backed by `SafeHTTPClient` SSRF protections.
+  - `GenerateDIDWebVH` with `WithWebVHPortable`, `WithWebVHTTL`, and
+    `WithWebVHService` options, returning the DID document, key material, and
+    signed initial `did.jsonl` entry.
+  - `DefaultResolver()` and `cmd/didcomm` (`resolve` and `generate --webvh`)
+    now support `did:webvh`.
+  - `ErrDIDDeactivated` and `ErrInvalidDIDLog` sentinel errors.
+  - `internal/jcs` RFC 8785 JSON Canonicalization Scheme implementation.
+
 ## [0.7.1] - 2026-10-23
 
 ### Fixed

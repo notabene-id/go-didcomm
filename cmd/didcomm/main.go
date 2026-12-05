@@ -27,6 +27,7 @@ const (
 	maxResponse    = 1 << 20
 	keysFile       = "keys.json"
 	didDocFile     = "did-doc.json"
+	didLogFile     = "did.jsonl"
 	encryptedMedia = "application/didcomm-encrypted+json"
 	signedMedia    = "application/didcomm-signed+json"
 	plainMedia     = "application/didcomm-plain+json"
@@ -68,15 +69,29 @@ func main() {
 func runGenerate(args []string) error {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	web := fs.String("web", "", "generate a did:web for this domain (default: did:key)")
-	path := fs.String("path", "", "optional did:web path")
+	webvh := fs.String("webvh", "", "generate a did:webvh for this domain (default: did:key)")
+	path := fs.String("path", "", "optional did:web or did:webvh path")
 	service := fs.String("service", "", "optional DIDCommMessaging service endpoint")
-	dir := fs.String("dir", "", "write did-doc.json and keys.json here (default: stdout, public doc only)")
+	dir := fs.String("dir", "", "write did-doc.json (and did.jsonl for did:webvh) and keys.json here (default: stdout, public doc only)")
 	printPrivate := fs.Bool("print-private", false, "with no --dir, also print private keys to stdout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *web != "" && *webvh != "" {
+		return errors.New("--web and --webvh are mutually exclusive")
+	}
 
-	doc, km, err := generateIdentity(*web, *path, *service)
+	var (
+		doc     *didcomm.DIDDocument
+		km      *didcomm.KeyMaterial
+		logLine []byte
+		err     error
+	)
+	if *webvh != "" {
+		doc, km, logLine, err = generateWebVHIdentity(*webvh, *path, *service)
+	} else {
+		doc, km, err = generateIdentity(*web, *path, *service)
+	}
 	if err != nil {
 		return err
 	}
@@ -86,11 +101,14 @@ func runGenerate(args []string) error {
 		return fmt.Errorf("marshal DID document: %w", err)
 	}
 	if *dir != "" {
-		return writeIdentity(*dir, docJSON, km)
+		return writeIdentity(*dir, docJSON, logLine, km)
 	}
 
 	if !*printPrivate {
 		fmt.Println(string(docJSON))
+		if len(logLine) > 0 {
+			fmt.Print(string(logLine))
+		}
 		fmt.Fprintln(os.Stderr, "(public DID document only; pass --dir to save keys or --print-private to reveal them)")
 		return nil
 	}
@@ -99,7 +117,21 @@ func runGenerate(args []string) error {
 		return fmt.Errorf("marshal keys: %w", err)
 	}
 	fmt.Printf("%s\n%s\n", docJSON, keysJSON)
+	if len(logLine) > 0 {
+		fmt.Print(string(logLine))
+	}
 	return nil
+}
+
+func generateWebVHIdentity(domain, path, service string) (*didcomm.DIDDocument, *didcomm.KeyMaterial, []byte, error) {
+	var opts []didcomm.WebVHOption
+	if service != "" {
+		opts = append(opts, didcomm.WithWebVHService(&didcomm.Service{
+			ID: "#didcomm", Type: didcomm.ServiceTypeDIDCommMessaging,
+			ServiceEndpoint: didcomm.ServiceEndpoint{URI: service, Accept: []string{"didcomm/v2"}},
+		}))
+	}
+	return didcomm.GenerateDIDWebVH(domain, path, opts...)
 }
 
 func generateIdentity(web, path, service string) (*didcomm.DIDDocument, *didcomm.KeyMaterial, error) {
@@ -119,7 +151,7 @@ func generateIdentity(web, path, service string) (*didcomm.DIDDocument, *didcomm
 	return doc, km, nil
 }
 
-func writeIdentity(dir string, docJSON []byte, km *didcomm.KeyMaterial) error {
+func writeIdentity(dir string, docJSON, logLine []byte, km *didcomm.KeyMaterial) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
@@ -130,10 +162,19 @@ func writeIdentity(dir string, docJSON []byte, km *didcomm.KeyMaterial) error {
 	if err := os.WriteFile(filepath.Join(dir, didDocFile), docJSON, 0o600); err != nil {
 		return fmt.Errorf("write DID document: %w", err)
 	}
+	if len(logLine) > 0 {
+		if err := os.WriteFile(filepath.Join(dir, didLogFile), logLine, 0o600); err != nil {
+			return fmt.Errorf("write DID log: %w", err)
+		}
+	}
 	if err := os.WriteFile(filepath.Join(dir, keysFile), keysJSON, 0o600); err != nil {
 		return fmt.Errorf("write keys: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "wrote %s and %s\n", filepath.Join(dir, didDocFile), filepath.Join(dir, keysFile))
+	if len(logLine) > 0 {
+		fmt.Fprintf(os.Stderr, "wrote %s, %s, and %s\n", filepath.Join(dir, didDocFile), filepath.Join(dir, didLogFile), filepath.Join(dir, keysFile))
+	} else {
+		fmt.Fprintf(os.Stderr, "wrote %s and %s\n", filepath.Join(dir, didDocFile), filepath.Join(dir, keysFile))
+	}
 	return nil
 }
 
@@ -279,8 +320,9 @@ func clientFor(keysPath string, loopback bool) (*didcomm.Client, error) {
 
 func resolver(loopback bool) didcomm.DIDResolver {
 	multi := didcomm.NewMultiResolver(map[string]didcomm.DIDResolver{
-		"did:key": &didcomm.DIDKeyResolver{},
-		"did:web": &didcomm.DIDWebResolver{AllowLoopback: loopback},
+		"did:key":   &didcomm.DIDKeyResolver{},
+		"did:web":   &didcomm.DIDWebResolver{AllowLoopback: loopback},
+		"did:webvh": &didcomm.DIDWebVHResolver{AllowLoopback: loopback},
 	}, nil)
 	return multi
 }

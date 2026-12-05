@@ -46,6 +46,7 @@ func (r *DIDWebResolver) Resolve(ctx context.Context, did string) (*DIDDocument,
 	client := r.HTTPClient
 	if client == nil {
 		client = SafeHTTPClient(r.AllowLoopback)
+		defer client.CloseIdleConnections()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
@@ -107,6 +108,7 @@ func SafeHTTPClient(allowLoopback bool) *http.Client {
 			DialContext:           dialer.DialContext,
 			TLSHandshakeTimeout:   resolveTimeout,
 			ResponseHeaderTimeout: resolveTimeout,
+			IdleConnTimeout:       30 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse

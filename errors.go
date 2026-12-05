@@ -11,6 +11,14 @@ var (
 	// Transient fetch failures (5xx, 429, network errors) are not wrapped with it.
 	ErrDIDNotFound = errors.New("didcomm: DID not found")
 
+	// ErrDIDDeactivated is returned when resolving a deactivated did:webvh DID
+	// without a historical version query parameter.
+	ErrDIDDeactivated = errors.New("didcomm: DID is deactivated")
+
+	// ErrInvalidDIDLog is returned when a did:webvh log fails cryptographic or
+	// structural verification.
+	ErrInvalidDIDLog = errors.New("didcomm: invalid DID log")
+
 	// ErrInvalidMessage is returned when a message is malformed or missing
 	// required fields.
 	ErrInvalidMessage = errors.New("didcomm: invalid message")
