@@ -8,8 +8,9 @@ import (
 
 // DID method prefixes routed by DefaultResolver.
 const (
-	methodDIDKey = "did:key"
-	methodDIDWeb = "did:web"
+	methodDIDKey   = "did:key"
+	methodDIDWeb   = "did:web"
+	methodDIDWebVH = "did:webvh"
 )
 
 // MultiResolver routes DID resolution to method-specific resolvers based on the DID prefix.
@@ -27,14 +28,15 @@ func NewMultiResolver(methods map[string]DIDResolver, fallback DIDResolver) *Mul
 	}
 }
 
-// DefaultResolver creates a MultiResolver pre-configured with did:key and did:web resolvers,
-// and an InMemoryResolver as fallback for manually stored documents.
+// DefaultResolver creates a MultiResolver pre-configured with did:key, did:web,
+// and did:webvh resolvers, and an InMemoryResolver as fallback for manually stored documents.
 // Returns both the MultiResolver (for use with Client) and the InMemoryResolver (for Store calls).
 func DefaultResolver() (*MultiResolver, *InMemoryResolver) {
 	mem := NewInMemoryResolver()
 	multi := NewMultiResolver(map[string]DIDResolver{
-		methodDIDKey: &DIDKeyResolver{},
-		methodDIDWeb: &DIDWebResolver{},
+		methodDIDKey:   &DIDKeyResolver{},
+		methodDIDWeb:   &DIDWebResolver{},
+		methodDIDWebVH: &DIDWebVHResolver{},
 	}, mem)
 	return multi, mem
 }
