@@ -43,6 +43,11 @@ func TestCanonicalize_RFC8785Vectors(t *testing.T) {
 			in:   `{"ab":[-1,-1.5,-1e21,-1e-7],"a":2}`,
 			want: `{"a":2,"ab":[-1,-1.5,-1e+21,-1e-7]}`,
 		},
+		{
+			name: "valid surrogate pair",
+			in:   `{"emoji":"\uD83D\uDE00"}`,
+			want: "{\"emoji\":\"\U0001f600\"}",
+		},
 	}
 
 	for _, tt := range tests {
@@ -64,6 +69,12 @@ func TestCanonicalize_Errors(t *testing.T) {
 		`{invalid`,
 		`{"a":1} {"b":2}`,
 		`1e309`,
+		`{"a":1,"a":2}`,
+		`{"outer":{"k":1,"k":2}}`,
+		`{"s":"\uD800"}`,
+		`{"s":"\uD800\u0041"}`,
+		`{"s":"\uDC00"}`,
+		"{\"s\":\"\xff\"}",
 	}
 	for _, in := range tests {
 		if _, err := Canonicalize([]byte(in)); err == nil {

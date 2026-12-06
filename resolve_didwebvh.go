@@ -20,18 +20,18 @@ import (
 
 // did:webvh v1.0 protocol constants and resolution limits.
 const (
-	webVHPrefix        = "did:webvh:"
-	webVHMethodV1      = "did:webvh:1.0"
-	webVHSCIDHolder    = "{SCID}"
-	webVHLogFile       = "did.jsonl"
-	webVHWitnessFile   = "did-witness.json"
-	webVHDefaultTTL    = 3600
-	webVHMaxTTL        = 1 << 31
-	webVHFutureSkew    = 5 * time.Minute
-	maxDIDLogBytes     = 4 << 20 // 4 MiB
-	maxWitnessBytes    = 2 << 20 // 2 MiB
-	webVHSCIDLen       = 46
-	sha256MultihashLen = 34 // 0x12 (sha2-256) + 0x20 (32) + 32-byte digest
+	webVHPrefix              = "did:webvh:"
+	webVHMethodV1            = "did:webvh:1.0"
+	webVHSCIDHolder          = "{SCID}"
+	webVHLogFile             = "did.jsonl"
+	webVHWitnessFile         = "did-witness.json"
+	webVHDefaultTTL    int64 = 3600
+	webVHMaxTTL        int64 = 1 << 31
+	webVHFutureSkew          = 5 * time.Minute
+	maxDIDLogBytes           = 4 << 20 // 4 MiB
+	maxWitnessBytes          = 2 << 20 // 2 MiB
+	webVHSCIDLen             = 46
+	sha256MultihashLen       = 34 // 0x12 (sha2-256) + 0x20 (32) + 32-byte digest
 )
 
 // DIDWebVHResolver resolves did:webvh v1.0 DIDs over HTTPS and cryptographically
@@ -71,7 +71,7 @@ type WebVHMetadata struct {
 	SCID        string        `json:"scid"`
 	Portable    bool          `json:"portable"`
 	Deactivated bool          `json:"deactivated"`
-	TTL         int           `json:"ttl"`
+	TTL         int64         `json:"ttl"`
 	Witness     *WebVHWitness `json:"witness,omitempty"`
 	Watchers    []string      `json:"watchers,omitempty"`
 }

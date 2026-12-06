@@ -56,7 +56,7 @@ type webVHParamsState struct {
 	watchers      []string
 	portable      bool
 	deactivated   bool
-	ttl           int
+	ttl           int64
 }
 
 func defaultWebVHParamsState() webVHParamsState {
@@ -84,7 +84,7 @@ type webVHParamsDelta struct {
 	hasDeactivated   bool
 	deactivated      bool
 	hasTTL           bool
-	ttl              int
+	ttl              int64
 }
 
 // dataIntegrityProof represents a W3C Data Integrity proof in a did:webvh log or witness file.
@@ -179,6 +179,12 @@ func verifyWebVHEntry(
 	prevActive *webVHParamsState,
 	now time.Time,
 ) (*verifiedWebVHEntry, webVHParamsState, string, error) {
+	// Validate strict RFC 8785 JSON rules (no duplicate object keys, no lone
+	// Unicode surrogates) before unmarshaling into a Go map.
+	if _, err := jcs.Canonicalize(rawLine); err != nil {
+		return nil, webVHParamsState{}, "", fmt.Errorf("invalid JSON: %w", err)
+	}
+
 	var rawObj map[string]json.RawMessage
 	if err := json.Unmarshal(rawLine, &rawObj); err != nil {
 		return nil, webVHParamsState{}, "", fmt.Errorf("parse JSON object: %w", err)
@@ -208,7 +214,8 @@ func verifyWebVHEntry(
 		return nil, webVHParamsState{}, "", cryptoErr
 	}
 
-	stateRaw, stateID, err := validateEntryState(rawObj["state"], expectedSCID, prevStateID, newActive.portable)
+	stateRaw := rawObj["state"]
+	stateID, err := validateEntryState(stateRaw, expectedSCID, prevStateID, newActive.portable)
 	if err != nil {
 		return nil, webVHParamsState{}, "", err
 	}
@@ -398,7 +405,7 @@ func parseTTLParam(delta *webVHParamsDelta, val []byte, isNull bool) error {
 		delta.ttl = webVHDefaultTTL
 		return nil
 	}
-	var n int
+	var n int64
 	if err := json.Unmarshal(val, &n); err != nil {
 		return fmt.Errorf("ttl must be an integer: %w", err)
 	}
@@ -591,42 +598,42 @@ func activeSigningKeys(idx int, prev, current *webVHParamsState) []string {
 
 // validateEntryState validates the state DID Document's id, SCID immutability,
 // and portability rules.
-func validateEntryState(stateRaw json.RawMessage, expectedSCID, prevStateID string, portable bool) (json.RawMessage, string, error) {
+func validateEntryState(stateRaw json.RawMessage, expectedSCID, prevStateID string, portable bool) (string, error) {
 	if len(stateRaw) == 0 {
-		return nil, "", errors.New("missing state")
+		return "", errors.New("missing state")
 	}
 	var probe struct {
 		ID          string   `json:"id"`
 		AlsoKnownAs []string `json:"alsoKnownAs"`
 	}
 	if err := json.Unmarshal(stateRaw, &probe); err != nil {
-		return nil, "", fmt.Errorf("parse state: %w", err)
+		return "", fmt.Errorf("parse state: %w", err)
 	}
 	if probe.ID == "" {
-		return nil, "", errors.New("state missing id")
+		return "", errors.New("state missing id")
 	}
 	// state.id must be a valid bare did:webvh DID (no path/query/fragment).
 	if strings.ContainsAny(probe.ID, "/?#") {
-		return nil, "", fmt.Errorf("state.id %q must be a bare DID without path, query, or fragment", probe.ID)
+		return "", fmt.Errorf("state.id %q must be a bare DID without path, query, or fragment", probe.ID)
 	}
 	// Validate syntax and SCID immutability (allowLoopback=true here so local dev DIDs validate).
 	stateSCID, _, _, err := parseBareWebVHDID(probe.ID, true)
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid state.id %q: %w", probe.ID, err)
+		return "", fmt.Errorf("invalid state.id %q: %w", probe.ID, err)
 	}
 	if stateSCID != expectedSCID {
-		return nil, "", fmt.Errorf("state.id SCID %q does not match expected SCID %q", stateSCID, expectedSCID)
+		return "", fmt.Errorf("state.id SCID %q does not match expected SCID %q", stateSCID, expectedSCID)
 	}
 
 	if prevStateID != "" && probe.ID != prevStateID {
 		if !portable {
-			return nil, "", fmt.Errorf("state.id changed from %q to %q but portable is false", prevStateID, probe.ID)
+			return "", fmt.Errorf("state.id changed from %q to %q but portable is false", prevStateID, probe.ID)
 		}
 		if !slices.Contains(probe.AlsoKnownAs, prevStateID) {
-			return nil, "", fmt.Errorf("portable rename from %q to %q missing prior DID in alsoKnownAs", prevStateID, probe.ID)
+			return "", fmt.Errorf("portable rename from %q to %q missing prior DID in alsoKnownAs", prevStateID, probe.ID)
 		}
 	}
-	return stateRaw, probe.ID, nil
+	return probe.ID, nil
 }
 
 // verifySCID verifies the self-certifying identifier of the first log entry.

@@ -13,19 +13,29 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Canonicalize transforms a JSON value into its RFC 8785 canonical form.
+// It rejects duplicate object keys, lone Unicode surrogates, invalid UTF-8,
+// and trailing tokens.
 func Canonicalize(input []byte) ([]byte, error) {
+	if !utf8.Valid(input) {
+		return nil, errors.New("jcs: invalid UTF-8 input")
+	}
+	if err := rejectLoneSurrogates(input); err != nil {
+		return nil, err
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(input))
 	dec.UseNumber()
 
-	var val any
-	if err := dec.Decode(&val); err != nil {
-		return nil, fmt.Errorf("jcs: parse json: %w", err)
+	val, err := decodeStrict(dec)
+	if err != nil {
+		return nil, err
 	}
 	// Ensure no trailing non-whitespace tokens.
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("jcs: trailing data after JSON value")
 	}
 
@@ -34,6 +44,132 @@ func Canonicalize(input []byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// decodeStrict decodes a single JSON value while rejecting duplicate object keys.
+func decodeStrict(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("jcs: parse json: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		return decodeStrictObject(dec)
+	case '[':
+		return decodeStrictArray(dec)
+	default:
+		return nil, fmt.Errorf("jcs: unexpected delimiter %q", delim)
+	}
+}
+
+func decodeStrictObject(dec *json.Decoder) (map[string]any, error) {
+	obj := make(map[string]any)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("jcs: parse object key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("jcs: expected string key, got %T", keyTok)
+		}
+		if _, dup := obj[key]; dup {
+			return nil, fmt.Errorf("jcs: duplicate object key %q", key)
+		}
+		val, err := decodeStrict(dec)
+		if err != nil {
+			return nil, err
+		}
+		obj[key] = val
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, fmt.Errorf("jcs: close object: %w", err)
+	}
+	return obj, nil
+}
+
+func decodeStrictArray(dec *json.Decoder) ([]any, error) {
+	var arr []any
+	for dec.More() {
+		val, err := decodeStrict(dec)
+		if err != nil {
+			return nil, err
+		}
+		arr = append(arr, val)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, fmt.Errorf("jcs: close array: %w", err)
+	}
+	return arr, nil
+}
+
+// rejectLoneSurrogates scans JSON string literals and rejects any unpaired
+// UTF-16 surrogate escape (\uD800..\uDFFF).
+func rejectLoneSurrogates(input []byte) error {
+	inString := false
+	for i := 0; i < len(input); i++ {
+		if !inString {
+			if input[i] == '"' {
+				inString = true
+			}
+			continue
+		}
+		switch input[i] {
+		case '"':
+			inString = false
+		case '\\':
+			next, err := checkEscape(input, i)
+			if err != nil {
+				return err
+			}
+			i = next
+		}
+	}
+	return nil
+}
+
+// checkEscape validates a backslash escape at input[i] and returns the index
+// of the last byte consumed by the escape.
+func checkEscape(input []byte, i int) (int, error) {
+	if i+1 >= len(input) {
+		return i, errors.New("jcs: truncated escape sequence")
+	}
+	if input[i+1] != 'u' {
+		return i + 1, nil
+	}
+	code, ok := parseHex4(input, i+2)
+	if !ok {
+		return i + 1, errors.New("jcs: invalid \\u escape")
+	}
+	if code >= 0xDC00 && code <= 0xDFFF {
+		return i + 5, fmt.Errorf("jcs: lone low surrogate \\u%04x", code)
+	}
+	if code >= 0xD800 && code <= 0xDBFF {
+		if i+11 >= len(input) || input[i+6] != '\\' || input[i+7] != 'u' {
+			return i + 5, fmt.Errorf("jcs: lone high surrogate \\u%04x", code)
+		}
+		low, lowOK := parseHex4(input, i+8)
+		if !lowOK || low < 0xDC00 || low > 0xDFFF {
+			return i + 5, fmt.Errorf("jcs: lone high surrogate \\u%04x", code)
+		}
+		return i + 11, nil
+	}
+	return i + 5, nil
+}
+
+func parseHex4(b []byte, start int) (uint16, bool) {
+	if start+4 > len(b) {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(string(b[start:start+4]), 16, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(v), true
 }
 
 func writeValue(buf *bytes.Buffer, v any) error {

@@ -550,6 +550,19 @@ func TestDIDWebVHResolver_NegativeSecurityChecks(t *testing.T) {
 		}
 	})
 
+	t.Run("duplicate top-level log key rejected", func(t *testing.T) {
+		doc, _, logLine, err := GenerateDIDWebVH("example.com", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Inject a duplicate top-level key before the closing brace.
+		trimmed := strings.TrimSpace(string(logLine))
+		dup := trimmed[:len(trimmed)-1] + `,"versionTime":"2000-01-01T00:00:00Z"}`
+		if _, err := verifyWebVHLog(doc.ID, extractSCID(doc.ID), []byte(dup), time.Now()); !errors.Is(err, ErrInvalidDIDLog) {
+			t.Fatalf("expected ErrInvalidDIDLog for duplicate top-level log key, got %v", err)
+		}
+	})
+
 	t.Run("portability migration, spoofing, and post-deactivation", func(t *testing.T) {
 		// Create portable DID on old.example, then append valid entry 2 migrating to new.example.
 		doc1, km1, line1, err := GenerateDIDWebVH("old.example", "", WithWebVHPortable(true))
@@ -712,15 +725,42 @@ func TestGenerateDIDWebVH_ValidationAndNormalization(t *testing.T) {
 	}
 
 	// Normalization: uppercase domain + path requiring percent-encoding produces a resolvable DID.
-	doc, _, logLine, err := GenerateDIDWebVH("Example.COM:8443", "users/alice smith", nil)
+	doc, _, logLine, err := GenerateDIDWebVH("Example.COM:8443", "users/alice smith", WithWebVHTTL(webVHMaxTTL))
 	if err != nil {
 		t.Fatalf("GenerateDIDWebVH normalized: %v", err)
 	}
 	if !strings.HasSuffix(doc.ID, ":example.com%3A8443:users:alice%20smith") {
 		t.Fatalf("expected normalized DID, got %q", doc.ID)
 	}
-	if _, err := verifyWebVHLog(doc.ID, extractSCID(doc.ID), logLine, time.Now()); err != nil {
-		t.Fatalf("generated normalized log failed self-verification: %v", err)
+	if _, verifyErr := verifyWebVHLog(doc.ID, extractSCID(doc.ID), logLine, time.Now()); verifyErr != nil {
+		t.Fatalf("generated normalized log failed self-verification: %v", verifyErr)
+	}
+
+	// Literal colon inside a path segment must be encoded as %3A so resolution
+	// fetches /a:b/did.jsonl instead of splitting into /a/b/did.jsonl.
+	colonDoc, _, colonLog, err := GenerateDIDWebVH("example.com", "a:b")
+	if err != nil {
+		t.Fatalf("GenerateDIDWebVH colon path: %v", err)
+	}
+	if !strings.HasSuffix(colonDoc.ID, ":example.com:a%3Ab") {
+		t.Fatalf("expected colon encoded as %%3A, got %q", colonDoc.ID)
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/a:b/did.jsonl" {
+			t.Errorf("unexpected request path %q, want /a:b/did.jsonl", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/jsonl")
+		w.Write(colonLog)
+	}))
+	defer srv.Close()
+	resolved, err := newTestWebVHResolver(srv).Resolve(context.Background(), colonDoc.ID)
+	if err != nil {
+		t.Fatalf("resolve colon-path did:webvh: %v", err)
+	}
+	if resolved.ID != colonDoc.ID {
+		t.Fatalf("resolved ID = %q, want %q", resolved.ID, colonDoc.ID)
 	}
 }
 

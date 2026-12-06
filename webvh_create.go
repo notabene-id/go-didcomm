@@ -17,7 +17,7 @@ type WebVHOption func(*webVHCreateConfig)
 type webVHCreateConfig struct {
 	portable bool
 	hasTTL   bool
-	ttl      int
+	ttl      int64
 	services []Service
 }
 
@@ -29,7 +29,7 @@ func WithWebVHPortable(portable bool) WebVHOption {
 }
 
 // WithWebVHTTL sets the ttl parameter (in seconds, 0..2^31) in the initial did:webvh log entry.
-func WithWebVHTTL(ttl int) WebVHOption {
+func WithWebVHTTL(ttl int64) WebVHOption {
 	return func(c *webVHCreateConfig) {
 		c.hasTTL = true
 		c.ttl = ttl
@@ -52,7 +52,7 @@ type webVHCreateParams struct {
 	SCID       string   `json:"scid"`
 	UpdateKeys []string `json:"updateKeys"`
 	Portable   bool     `json:"portable"`
-	TTL        *int     `json:"ttl,omitempty"`
+	TTL        *int64   `json:"ttl,omitempty"`
 }
 
 // webVHPrelimEntry is the wire format of a log entry prior to attaching proof.
@@ -167,7 +167,13 @@ func buildWebVHDIDTemplate(domain, path string) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("%w: invalid path %q: %w", ErrInvalidMessage, path, err)
 			}
-			didTemplate += ":" + strings.ReplaceAll(encodedPath, "/", ":")
+			// url.PathEscape leaves ':' unescaped, but ':' is the DID segment delimiter
+			// in did:webvh, so encode literal colons inside segments as uppercase %3A.
+			encodedSegs := strings.Split(encodedPath, "/")
+			for i, seg := range encodedSegs {
+				encodedSegs[i] = strings.ReplaceAll(seg, ":", "%3A")
+			}
+			didTemplate += ":" + strings.Join(encodedSegs, ":")
 		}
 	}
 	return didTemplate, nil
