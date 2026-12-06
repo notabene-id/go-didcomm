@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/mlkem"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -280,6 +285,323 @@ func TestAKPJWK_ValidationAndNegativeCases(t *testing.T) {
 	if _, kpErr := GenerateMLKEMKeyPair(jwa.ECDH_ES_A256KW()); !errors.Is(kpErr, ErrUnsupportedKeyType) {
 		t.Fatalf("expected ErrUnsupportedKeyType, got %v", kpErr)
 	}
+}
+
+func TestAKPJWK_CustomFieldsRoundtrip(t *testing.T) {
+	key, err := GenerateMLKEM1024Key()
+	if err != nil {
+		t.Fatalf("GenerateMLKEM1024Key: %v", err)
+	}
+
+	if err = key.Set("enabled", true); err != nil {
+		t.Fatalf("Set bool: %v", err)
+	}
+	if err = key.Set("priority", 7); err != nil {
+		t.Fatalf("Set int: %v", err)
+	}
+	if err = key.Set("tags", []string{"pqc", "cnsa2"}); err != nil {
+		t.Fatalf("Set []string: %v", err)
+	}
+
+	var enabled bool
+	if err = key.Get("enabled", &enabled); err != nil || !enabled {
+		t.Fatalf("Get bool = %v, err=%v", enabled, err)
+	}
+	var priority int
+	if err = key.Get("priority", &priority); err != nil || priority != 7 {
+		t.Fatalf("Get int = %v, err=%v", priority, err)
+	}
+	var tags []string
+	if err = key.Get("tags", &tags); err != nil || len(tags) != 2 || tags[0] != "pqc" {
+		t.Fatalf("Get []string = %v, err=%v", tags, err)
+	}
+
+	// Incompatible destination type must fail cleanly
+	var wrongType string
+	if err = key.Get("enabled", &wrongType); err == nil {
+		t.Fatal("expected Get(bool) into *string to fail")
+	}
+
+	// JSON roundtrip preserves custom bool field
+	raw, err := json.Marshal(key)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	parsed, err := jwk.ParseKey(raw)
+	if err != nil {
+		t.Fatalf("ParseKey: %v", err)
+	}
+	var parsedEnabled bool
+	if err = parsed.Get("enabled", &parsedEnabled); err != nil || !parsedEnabled {
+		t.Fatalf("parsed Get bool = %v, err=%v", parsedEnabled, err)
+	}
+}
+
+func TestConcatKDFSHA256_IndependentVectors(t *testing.T) {
+	// Independent NIST SP 800-56A / RFC 7518 §4.6.2 SHA-256 Concat KDF vectors
+	// computed outside this package: SHA256(BE32(1) || Z || LP(algID) || LP(apu) || LP(apv) || BE32(256)).
+	z := make([]byte, 32)
+	for i := range z {
+		z[i] = byte(i)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		algID   string
+		apu     string
+		apv     string
+		wantHex string
+	}{
+		{
+			name:    "ML-KEM-1024+A256KW empty party info (tap-clever default)",
+			algID:   "ML-KEM-1024+A256KW",
+			wantHex: "28c257ee16fce720cba20709a2cac3bc621356cf7491dd1eecd2636da428116d",
+		},
+		{
+			name:    "ML-KEM-768+A256KW with apu and apv",
+			algID:   "ML-KEM-768+A256KW",
+			apu:     "Alice",
+			apv:     "Bob",
+			wantHex: "a82e9c889ba5a458f1c7139e8b09d581cd57acfa3e8d1f512f67f048f892cc12",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := concatKDFSHA256(z, []byte(tc.algID), []byte(tc.apu), []byte(tc.apv))
+			if hex.EncodeToString(got) != tc.wantHex {
+				t.Fatalf("KDF mismatch:\ngot  %x\nwant %s", got, tc.wantHex)
+			}
+		})
+	}
+}
+
+func TestMLKEM_IndependentTapCleverWireInterop(t *testing.T) {
+	// Independent bidirectional wire-format interop test matching tap-clever/didcomm/jwe.clvr:
+	// 1) Peer -> go-didcomm: encrypt using only stdlib crypto (no jwx/go-didcomm helpers)
+	//    emitting tap-clever's exact General JWE JSON layout, then decrypt via Client.Unpack.
+	// 2) go-didcomm -> Peer: encrypt via Client.PackAnoncrypt, then independently decrypt
+	//    following tap-clever's jweDecryptJsonMlKem1024A256Kw steps using only stdlib crypto.
+	ctx := context.Background()
+
+	seed := make([]byte, mlkem.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	bobDK, err := mlkem.NewDecapsulationKey1024(seed)
+	if err != nil {
+		t.Fatalf("NewDecapsulationKey1024: %v", err)
+	}
+
+	bobKey, err := NewMLKEMKeyFromSeed(MLKEM1024A256KW(), seed)
+	if err != nil {
+		t.Fatalf("NewMLKEMKeyFromSeed: %v", err)
+	}
+	bobKID := "did:web:bob.example#mlkem1024"
+	if err = bobKey.Set(jwk.KeyIDKey, bobKID); err != nil {
+		t.Fatalf("set kid: %v", err)
+	}
+	bobPub, err := jwk.PublicKeyOf(bobKey)
+	if err != nil {
+		t.Fatalf("PublicKeyOf: %v", err)
+	}
+
+	bobDoc := &DIDDocument{
+		ID: "did:web:bob.example",
+		KeyAgreement: []VerificationMethod{
+			{ID: bobKID, Type: "JsonWebKey2020", Controller: "did:web:bob.example", PublicKey: bobPub},
+		},
+	}
+	resolver := NewInMemoryResolver()
+	resolver.Store(bobDoc)
+	secrets := NewInMemorySecretsStore()
+	secrets.StoreKey(bobKey)
+	client := NewClient(resolver, secrets)
+
+	// --- Direction 1: Independent peer (tap-clever layout) -> go-didcomm Client.Unpack ---
+	peerPlaintext := []byte(`{"id":"peer-clever-1","type":"https://tap.rsvp/schema/1.0#Transfer","body":{"amount":"99.50"}}`)
+	peerJWE := independentTapCleverEncryptMLKEM1024(t, bobDK.EncapsulationKey(), bobKID, peerPlaintext)
+
+	unpacked, err := client.Unpack(ctx, peerJWE)
+	if err != nil {
+		t.Fatalf("Client.Unpack failed on independent tap-clever JWE: %v", err)
+	}
+	if !unpacked.Encrypted || unpacked.Signed || !unpacked.Anonymous {
+		t.Fatalf("unexpected flags: %+v", unpacked)
+	}
+	if unpacked.Message.ID != "peer-clever-1" {
+		t.Fatalf("message ID = %q, want peer-clever-1", unpacked.Message.ID)
+	}
+
+	// --- Direction 2: go-didcomm Client.PackAnoncrypt -> Independent peer decrypt ---
+	msg := &Message{
+		ID:   "go-to-clever-1",
+		Type: "https://tap.rsvp/schema/1.0#Transfer",
+		To:   []string{bobDoc.ID},
+		Body: json.RawMessage(`{"amount":"123.45"}`),
+	}
+	goJWE, err := client.PackAnoncrypt(ctx, msg)
+	if err != nil {
+		t.Fatalf("Client.PackAnoncrypt: %v", err)
+	}
+	peerDecrypted := independentTapCleverDecryptMLKEM1024(t, bobDK, goJWE)
+	var decoded Message
+	if err = json.Unmarshal(peerDecrypted, &decoded); err != nil {
+		t.Fatalf("unmarshal peer-decrypted payload: %v", err)
+	}
+	if decoded.ID != msg.ID {
+		t.Fatalf("peer-decrypted ID = %q, want %q", decoded.ID, msg.ID)
+	}
+}
+
+func independentTapCleverEncryptMLKEM1024(t *testing.T, ek *mlkem.EncapsulationKey1024, kid string, plaintext []byte) []byte {
+	t.Helper()
+	ss, kemCt := ek.Encapsulate()
+
+	// Independent NIST SP 800-56A Concat KDF SHA-256
+	algBytes := []byte("ML-KEM-1024+A256KW")
+	kdfIn := make([]byte, 0, 4+32+4+len(algBytes)+4+4+4)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 1)
+	kdfIn = append(kdfIn, ss...)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, uint32(len(algBytes)))
+	kdfIn = append(kdfIn, algBytes...)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 0) // empty apu
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 0) // empty apv
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 256)
+	kek := sha256.Sum256(kdfIn)
+
+	// Deterministic 64-byte CEK (32-byte MAC key || 32-byte AES-256-CBC key) and 16-byte IV
+	cek := make([]byte, 64)
+	for i := range cek {
+		cek[i] = byte(0x10 + i)
+	}
+	iv := make([]byte, 16)
+	for i := range iv {
+		iv[i] = byte(0xa0 + i)
+	}
+
+	wrapped, err := a256kwWrap(kek[:], cek)
+	if err != nil {
+		t.Fatalf("wrap CEK: %v", err)
+	}
+
+	// Protected header matching tap-clever/didcomm/jwe.clvr:306-313
+	protB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"application/didcomm-encrypted+json","enc":"A256CBC-HS512"}`))
+
+	// RFC 7518 §5.2.5 A256CBC-HS512
+	padLen := aes.BlockSize - (len(plaintext) % aes.BlockSize)
+	padded := append(append([]byte(nil), plaintext...), bytes.Repeat([]byte{byte(padLen)}, padLen)...)
+	block, err := aes.NewCipher(cek[32:])
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	ct := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, padded)
+
+	mac := hmac.New(sha512.New, cek[:32])
+	mac.Write([]byte(protB64))
+	mac.Write(iv)
+	mac.Write(ct)
+	var al [8]byte
+	binary.BigEndian.PutUint64(al[:], uint64(len(protB64))*8)
+	mac.Write(al[:])
+	tag := mac.Sum(nil)[:32]
+
+	jweObj := map[string]any{
+		"protected": protB64,
+		"recipients": []map[string]any{
+			{
+				"header": map[string]string{
+					"alg": "ML-KEM-1024+A256KW",
+					"kid": kid,
+					"ek":  base64.RawURLEncoding.EncodeToString(kemCt),
+				},
+				"encrypted_key": base64.RawURLEncoding.EncodeToString(wrapped),
+			},
+		},
+		"iv":         base64.RawURLEncoding.EncodeToString(iv),
+		"ciphertext": base64.RawURLEncoding.EncodeToString(ct),
+		"tag":        base64.RawURLEncoding.EncodeToString(tag),
+	}
+	out, err := json.Marshal(jweObj)
+	if err != nil {
+		t.Fatalf("marshal peer JWE: %v", err)
+	}
+	return out
+}
+
+func independentTapCleverDecryptMLKEM1024(t *testing.T, dk *mlkem.DecapsulationKey1024, jweBytes []byte) []byte {
+	t.Helper()
+	var env struct {
+		Protected  string `json:"protected"`
+		IV         string `json:"iv"`
+		Ciphertext string `json:"ciphertext"`
+		Tag        string `json:"tag"`
+		Recipients []struct {
+			Header struct {
+				Alg string `json:"alg"`
+				EK  string `json:"ek"`
+			} `json:"header"`
+			EncryptedKey string `json:"encrypted_key"`
+		} `json:"recipients"`
+	}
+	if err := json.Unmarshal(jweBytes, &env); err != nil {
+		t.Fatalf("unmarshal JWE: %v", err)
+	}
+	if len(env.Recipients) == 0 {
+		t.Fatal("tap-clever requires recipients[0]")
+	}
+	r0 := env.Recipients[0]
+	if r0.Header.Alg != "ML-KEM-1024+A256KW" {
+		t.Fatalf("alg = %q", r0.Header.Alg)
+	}
+	kemCt, err := base64.RawURLEncoding.DecodeString(r0.Header.EK)
+	if err != nil {
+		t.Fatalf("decode ek: %v", err)
+	}
+	ss, err := dk.Decapsulate(kemCt)
+	if err != nil {
+		t.Fatalf("Decapsulate: %v", err)
+	}
+
+	algBytes := []byte("ML-KEM-1024+A256KW")
+	kdfIn := make([]byte, 0, 4+32+4+len(algBytes)+12)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 1)
+	kdfIn = append(kdfIn, ss...)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, uint32(len(algBytes)))
+	kdfIn = append(kdfIn, algBytes...)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 0)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 0)
+	kdfIn = binary.BigEndian.AppendUint32(kdfIn, 256)
+	kek := sha256.Sum256(kdfIn)
+
+	wrapped, err := base64.RawURLEncoding.DecodeString(r0.EncryptedKey)
+	if err != nil {
+		t.Fatalf("decode encrypted_key: %v", err)
+	}
+	cek, err := a256kwUnwrap(kek[:], wrapped)
+	if err != nil {
+		t.Fatalf("unwrap CEK: %v", err)
+	}
+
+	iv, _ := base64.RawURLEncoding.DecodeString(env.IV)
+	ct, _ := base64.RawURLEncoding.DecodeString(env.Ciphertext)
+	tag, _ := base64.RawURLEncoding.DecodeString(env.Tag)
+
+	mac := hmac.New(sha512.New, cek[:32])
+	mac.Write([]byte(env.Protected))
+	mac.Write(iv)
+	mac.Write(ct)
+	var al [8]byte
+	binary.BigEndian.PutUint64(al[:], uint64(len(env.Protected))*8)
+	mac.Write(al[:])
+	if !hmac.Equal(mac.Sum(nil)[:32], tag) {
+		t.Fatal("A256CBC-HS512 MAC mismatch")
+	}
+
+	block, _ := aes.NewCipher(cek[32:])
+	pt := make([]byte, len(ct))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(pt, ct)
+	padLen := int(pt[len(pt)-1])
+	return pt[:len(pt)-padLen]
 }
 
 func TestClient_MLKEM_Anoncrypt_And_Authcrypt(t *testing.T) {

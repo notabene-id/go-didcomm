@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -477,42 +478,24 @@ func (k *akpKey) Get(name string, dst any) error {
 }
 
 func assignValue(dst, src any) error {
-	switch d := dst.(type) {
-	case *string:
-		if s, ok := src.(string); ok {
-			*d = s
-			return nil
-		}
-	case *[]byte:
-		if b, ok := src.([]byte); ok {
-			*d = b
-			return nil
-		}
-	case *jwa.KeyType:
-		if kt, ok := src.(jwa.KeyType); ok {
-			*d = kt
-			return nil
-		}
-	case *jwa.KeyAlgorithm:
-		if ka, ok := src.(jwa.KeyAlgorithm); ok {
-			*d = ka
-			return nil
-		}
-	case *jwa.KeyEncryptionAlgorithm:
-		if kea, ok := src.(jwa.KeyEncryptionAlgorithm); ok {
-			*d = kea
-			return nil
-		}
-	case *jwk.KeyOperationList:
-		if ops, ok := src.(jwk.KeyOperationList); ok {
-			*d = ops
-			return nil
-		}
-	case *any:
-		*d = src
+	if dst == nil {
+		return errors.New("cannot assign into nil destination")
+	}
+	rv := reflect.ValueOf(dst)
+	if rv.Kind() != reflect.Ptr || rv.IsNil() {
+		return fmt.Errorf("destination must be a non-nil pointer, got %T", dst)
+	}
+	elem := rv.Elem()
+	if src == nil {
+		elem.Set(reflect.Zero(elem.Type()))
 		return nil
 	}
-	return fmt.Errorf("cannot assign %T to %T", src, dst)
+	sv := reflect.ValueOf(src)
+	if !sv.Type().AssignableTo(elem.Type()) {
+		return fmt.Errorf("cannot assign %T to %T", src, dst)
+	}
+	elem.Set(sv)
+	return nil
 }
 
 func (k *akpKey) Set(name string, value any) error {
