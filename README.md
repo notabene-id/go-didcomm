@@ -98,9 +98,10 @@ type DIDResolver interface {
 ```
 
 Built-in resolvers: `DIDKeyResolver` (local), `DIDWebResolver` (HTTPS),
-`MultiResolver`, and `DefaultResolver()`. did:web resolution enforces a timeout,
-caps the response size, refuses redirects, and blocks private, loopback, and
-cloud-metadata addresses at dial time (`DIDWebResolver.AllowLoopback` re-enables
+`DIDWebVHResolver` (HTTPS + verifiable history per `did:webvh` v1.0),
+`MultiResolver`, and `DefaultResolver()`. `did:web` and `did:webvh` resolution
+enforces a timeout, caps response sizes, refuses redirects, and blocks private,
+loopback, and cloud-metadata addresses at dial time (`AllowLoopback` re-enables
 loopback for local dev). Verification methods are read from `publicKeyJwk`,
 `publicKeyBase58`, or `publicKeyMultibase`.
 

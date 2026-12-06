@@ -41,6 +41,28 @@ func TestGenerateIdentity(t *testing.T) {
 	if webDoc.ID != "did:web:example.com:alice" || len(webDoc.Service) != 1 {
 		t.Fatalf("did:web doc = %+v", webDoc)
 	}
+	webvhDoc, webvhKM, logLine, err := generateWebVHIdentity("example.com", "alice", "https://example.com/didcomm")
+	if err != nil {
+		t.Fatalf("did:webvh generate: %v", err)
+	}
+	if webvhKM.DID != webvhDoc.ID || len(webvhDoc.Service) != 1 || len(logLine) == 0 {
+		t.Fatalf("did:webvh doc = %+v, logLen=%d", webvhDoc, len(logLine))
+	}
+	if genErr := runGenerate([]string{"--web", "example.com", "--webvh", "example.com"}); genErr == nil {
+		t.Fatal("expected error when both --web and --webvh are specified")
+	}
+	outDir := t.TempDir()
+	docJSON, marshalErr := json.MarshalIndent(webvhDoc, "", "  ")
+	if marshalErr != nil {
+		t.Fatalf("marshal webvh doc: %v", marshalErr)
+	}
+	if writeErr := writeIdentity(outDir, docJSON, logLine, webvhKM); writeErr != nil {
+		t.Fatalf("writeIdentity with logLine: %v", writeErr)
+	}
+	writtenLog, err := os.ReadFile(filepath.Join(outDir, didLogFile))
+	if err != nil || string(writtenLog) != string(logLine) {
+		t.Fatalf("did.jsonl mismatch: err=%v len=%d", err, len(writtenLog))
+	}
 }
 
 func TestReadInput(t *testing.T) {
@@ -99,7 +121,7 @@ func writeParty(t *testing.T, dir string) *didcomm.DIDDocument {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeIdentity(dir, docJSON, km); err != nil {
+	if err := writeIdentity(dir, docJSON, nil, km); err != nil {
 		t.Fatal(err)
 	}
 	return doc
