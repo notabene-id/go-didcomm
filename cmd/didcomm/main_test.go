@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,8 +19,10 @@ func TestSendHTTPStatus(t *testing.T) {
 		status  int
 		wantErr bool
 	}{
+		{http.StatusOK, false},
 		{http.StatusAccepted, false},
 		{http.StatusNoContent, false},
+		{http.StatusMultipleChoices, true},
 		{http.StatusTemporaryRedirect, true},
 		{http.StatusBadRequest, true},
 		{http.StatusServiceUnavailable, true},
@@ -45,8 +48,9 @@ func TestSendHTTPStatus(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), http.StatusText(tt.status)) {
-				t.Fatalf("want error for %s, got %v", http.StatusText(tt.status), err)
+			want := fmt.Sprintf("%d %s", tt.status, http.StatusText(tt.status))
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("want error containing %q, got %v", want, err)
 			}
 		})
 	}
