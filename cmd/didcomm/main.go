@@ -347,7 +347,7 @@ func post(endpoint string, body []byte, allowLoopback bool) error {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponse))
 
 	fmt.Fprintf(os.Stderr, "HTTP %s\n", resp.Status)
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("server returned %s", resp.Status)
 	}
 	return nil

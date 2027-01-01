@@ -3,12 +3,54 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	didcomm "github.com/notabene-id/go-didcomm"
 )
+
+func TestSendHTTPStatus(t *testing.T) {
+	tests := []struct {
+		status  int
+		wantErr bool
+	}{
+		{http.StatusAccepted, false},
+		{http.StatusNoContent, false},
+		{http.StatusTemporaryRedirect, true},
+		{http.StatusBadRequest, true},
+		{http.StatusServiceUnavailable, true},
+	}
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/" {
+					t.Errorf("unexpected redirect to %s", r.URL.Path)
+					return
+				}
+				if tt.status == http.StatusTemporaryRedirect {
+					w.Header().Set("Location", "/other")
+				}
+				w.WriteHeader(tt.status)
+			}))
+			defer server.Close()
+
+			err := runSend([]string{"--allow-loopback", "--to", server.URL, "--message", `{"id":"1","body":{}}`})
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), http.StatusText(tt.status)) {
+				t.Fatalf("want error for %s, got %v", http.StatusText(tt.status), err)
+			}
+		})
+	}
+}
 
 func TestDetectContentType(t *testing.T) {
 	tests := []struct {
